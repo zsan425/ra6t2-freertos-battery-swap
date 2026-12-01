@@ -1,0 +1,41 @@
+RA6T2 合并工程（ONE 为主 + MQTT 联网）— 说明与两版对比（2026-08-11）
+====================================================================
+基准：RA6T2_ONE（BMS+HMI 合并版）
+参考：RA6T2_MQTT（专门改联网 / ESP8266）
+
+一、每一部分用谁的
+------------------
+文件/配置                                来源      说明
+network\esp8266.c/.h                     MQTT      IPD 解析重写、不丢分片帧、新增 DumpRx
+network\onenet.c                         MQTT      首次连接持续重试、掉线手动重连、
+                                                  CIPCLOSE 重试、双主题订阅、超时加大
+network\onenet_config.h                  ONE       SIMULATE_BMS_DATA=0（真实模式）
+network\onenet.h                         两版相同
+debug_uart\bsp_debug_uart.c              MQTT      比 ONE 多 WDT_Feed 喂狗（打印等待时）
+configuration.xml / ra_cfg.txt           MQTT      main 栈 0x400→0x4000（加大栈）
+RA6T2_Project.uvprojx                    ONE       RA_DFP 6.5.0（MQTT 是 6.4.0）
+其余全部（bms_uart/bsp_automation/
+hal_entry/hmi_manager/battery_monitor/
+motor_axis/servo/wdt/...）                ONE
+
+二、两版不同之处
+----------------
+1. esp8266.c：MQTT 版放弃“两次轮询字节数相同=帧收完”的 WaitRecive 判定
+   （分片时会把半截帧清掉导致 OK/CONNACK 收不到），改为直接扫缓冲找
+   "+IPD,<len>:" 并等 payload 收齐才返回；非 IPD 帧不清、缓冲快满才清；
+   删除阻塞版 GetIPD/ConnectBlocking（已无调用方）。
+2. onenet.c：上电第一次连接一直重试直到成功（失败原因同状态只打一次）；
+   连上后再掉线 → OFFLINE 手动 CONN；CIPSTART 失败先 AT+CIPCLOSE 再重试；
+   超时加大（CWJAP 15s/CIPSTART 12s/CONNACK 4s/SUBACK 3s）；
+   订阅 2 个主题（换电 invoke + property/post/reply 诊断平台是否接受上报）；
+   首次上报延迟，避免连上瞬间发包卡看门狗。
+3. onenet_config.h：仅 SIMULATE_BMS_DATA 不同（ONE=0 真实，MQTT=1 模拟）
+   → 用 ONE 的 0。
+4. debug_uart.c：MQTT 版在等待打印完成时 WDT_Feed，防大量打印触发看门狗。
+5. configuration.xml/ra_cfg.txt：main 栈 0x400 → 0x4000（MQTT 为网络代码加大栈）。
+6. uvprojx：PackID 6.5.0（ONE）vs 6.4.0（MQTT）→ 用 ONE。
+
+三、使用
+--------
+打开本工程 RA6T2_Project.uvprojx → Rebuild All → 烧录。
+联网行为：上电自动连到成功；掉线后打印 OFFLINE，手动串口发 CONN 重连。

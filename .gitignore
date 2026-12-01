@@ -1,0 +1,43 @@
+# Build outputs
+*.o
+*.d
+*.elf
+*.hex
+*.bin
+*.map
+*.out
+*.lst
+
+# IDE / Editor
+.vscode/
+.settings/
+.claude/
+*.scvd
+*.uvguix.*
+*.crf
+*.dep
+*.axf
+
+# Debug / Objects / Listings
+Debug/
+DebugConfig/
+Objects/
+Listings/
+RTE/
+JLinkLog.txt
+JLinkSettings.ini
+
+# OS files
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# FSP / RASC security config (generated, machine-specific)
+.secure_xml
+.secure_azone
+.api_xml
+
+# Temporary
+*.tmp
+*.bak
+*~
