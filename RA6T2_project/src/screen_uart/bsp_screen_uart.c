@@ -80,22 +80,39 @@ void screen_write_vp_text(uint16_t vp, const char *text)
 /* ====== 写文本(字编码) ====== */
 void screen_write_vp_text_w(uint16_t vp, const char *text)
 {
-    uint8_t wbuf[256]; uint8_t wlen=0, i=0;
-    uint8_t blen=(uint8_t)strlen(text);
-    while (i<blen && wlen<250) {
-        uint8_t b=(uint8_t)text[i];
-        if (b>=0x81 && b<=0xFE && (i+1)<blen) { wbuf[wlen++]=b; wbuf[wlen++]=text[i+1]; i+=2; }
-        else { wbuf[wlen++]=0x00; wbuf[wlen++]=b; i+=1; }
+    /* tx_buf[256] = 6 字节帧头 + wlen + 2 字节结束符 + 2 字节 CRC16 => wlen 上限 244 防越界 */
+    uint8_t wbuf[248];
+    uint16_t wlen = 0U;
+    size_t   i    = 0U;
+    size_t   blen = strlen(text);
+    while ((i < blen) && (wlen <= 242U)) {
+        uint8_t b = (uint8_t)text[i];
+        if ((b >= 0x81U) && (b <= 0xFEU) && ((i + 1U) < blen)) {
+            wbuf[wlen++] = b;
+            wbuf[wlen++] = (uint8_t)text[i + 1U];
+            i += 2U;
+        } else {
+            wbuf[wlen++] = 0x00U;
+            wbuf[wlen++] = b;
+            i += 1U;
+        }
     }
-    wbuf[wlen++]=0x00; wbuf[wlen++]=0x00;
-    uint8_t idx=0;
-    tx_buf[idx++]=0x5A; tx_buf[idx++]=0xA5;
-    tx_buf[idx++]=1+2+wlen+2; tx_buf[idx++]=0x10;
-    tx_buf[idx++]=(uint8_t)(vp>>8); tx_buf[idx++]=(uint8_t)(vp&0xFF);
-    memcpy(&tx_buf[idx], wbuf, wlen); idx+=wlen;
-    uint16_t crc=crc16(&tx_buf[3], idx-3);
-    tx_buf[idx++]=(uint8_t)(crc&0xFF); tx_buf[idx++]=(uint8_t)(crc>>8);
-    raw_send(tx_buf, idx); send_delay();
+    wbuf[wlen++] = 0x00U;
+    wbuf[wlen++] = 0x00U;
+    uint8_t idx = 0U;
+    tx_buf[idx++] = 0x5AU;
+    tx_buf[idx++] = 0xA5U;
+    tx_buf[idx++] = (uint8_t)(1U + 2U + wlen + 2U);
+    tx_buf[idx++] = 0x10U;
+    tx_buf[idx++] = (uint8_t)(vp >> 8U);
+    tx_buf[idx++] = (uint8_t)(vp & 0xFFU);
+    memcpy(&tx_buf[idx], wbuf, (size_t)wlen);
+    idx = (uint8_t)(idx + wlen);
+    uint16_t crc = crc16(&tx_buf[3], (uint8_t)(idx - 3U));
+    tx_buf[idx++] = (uint8_t)(crc & 0xFFU);
+    tx_buf[idx++] = (uint8_t)(crc >> 8U);
+    raw_send(tx_buf, idx);
+    send_delay();
 }
 
 /* ====== 写数值(16bit) ====== */
@@ -129,7 +146,8 @@ void screen_set_icon(uint16_t vp, uint16_t img)
 static uint32_t poll_tick;
 void screen_poll_touch(void)
 {
-    if ((g_sys_tick-poll_tick)<500) return;
+    /* 轮询周期缩短至 100ms，显著降低串口屏急停响应延迟 */
+    if ((g_sys_tick-poll_tick)<100U) return;
     poll_tick=g_sys_tick;
     uint8_t d[]={0x03,0x09,0x01,0x00,0x02};
     uint16_t crc=crc16(d,5);
@@ -144,8 +162,12 @@ void screen_uart_process_rx(void)
     while (Queue_Read(&screen_uart_rx, &b, 1))
     {
         switch (sr_state) {
-        case 0: if (b==0x5A) sr_state=1; break;
-        case 1: sr_state=(b==0xA5)?2:0; break;
+        case 0: if (b==0x5AU) sr_state=1; break;
+        case 1:
+            if (b==0xA5U) sr_state=2;
+            else if (b==0x5AU) sr_state=1;
+            else sr_state=0;
+            break;
         case 2:
             if ((b == 0U) || (b > sizeof(sr_buf))) { sr_state = 0; break; } /* 拒绝非法长度防状态机卡死 */
             sr_len = b; sr_idx = 0; sr_state = 3;

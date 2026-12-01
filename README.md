@@ -8,7 +8,8 @@
 [![MCU](https://img.shields.io/badge/MCU-Renesas_RA6T2_+_RA2E1-0066CC?style=flat-square)](#)
 [![RTOS](https://img.shields.io/badge/RTOS-FreeRTOS_V11.1.0-2EA44F?style=flat-square)](#)
 [![Build](https://img.shields.io/badge/ARMCLANG_V6-0_Error_%7C_0_Warning-brightgreen?style=flat-square)](#)
-[![Footprint](https://img.shields.io/badge/Flash_58.5KB_(11.4%25)-RAM_41.8KB_(65.3%25)-informational?style=flat-square)](#)
+[![CTest](https://img.shields.io/badge/Host_CTest-3%2F3_PASS_(Fault_Injection)-2EA44F?style=flat-square)](#)
+[![Footprint](https://img.shields.io/badge/Flash_59.0KB_(11.5%25)-RAM_42.0KB_(65.7%25)-informational?style=flat-square)](#)
 [![License](https://img.shields.io/badge/License-MIT-lightgrey?style=flat-square)](#)
 
 [系统架构](#-系统架构) · [实时设计与中断分层](#-freertos-多任务与中断分层) · [核心亮点](#-核心工程亮点) · [快速开始](#-快速开始) · [架构与面试指南](docs/FreeRTOS_架构与面试指南.md)
@@ -63,7 +64,7 @@ flowchart TB
 
 ## ⚙️ FreeRTOS 多任务与中断分层
 
-### 任务规划（64 KB SRAM 精算：总占用 41.8 KB / 65.3%，余量 ~22.2 KB）
+### 任务规划（64 KB SRAM 精算：总占用 42.0 KB / 65.7%，余量 ~22.0 KB）
 
 | 任务 | 优先级 | 栈大小 | 触发方式 / IPC | 职责 |
 | :--- | :---: | :---: | :--- | :--- |
@@ -96,6 +97,8 @@ flowchart TB
   NMI 看门狗及栈溢出/堆不足钩子先关断电机输出，再将坐标与故障码写入带 IEEE 802.3 CRC32 校验的 `.noinit` NVRAM；热复位后检测 `WDTRF` 立即夹持机械爪防电池跌落，并自动恢复三轴坐标。
 - **双 MCU BMS 均衡与融合 SOC**  
   RA2E1 + BQ76920 采用**奇偶分组被动均衡**（避免相邻引线双倍热耗散与检测盲区），`bms_soc.c` 融合库仑计安时积分与静置 OCV 校准，兼顾动态抗压降与长期无漂移。
+- **主机侧 CMake/CTest 故障注入回归套件（`tests/`）**  
+  对生产 C 源码直接构建离线单元测试（`/W4 /WX` 零警告 3/3 PASS）：覆盖 **A/B 乒乓 NVRAM 1,000 次写入磨损均衡与迁移中途掉电/半写注入 + NMI 故障快照 CRC32 往返**、**128 种 BMS 故障组合 FET 安全不变量穷举 + OCV/安时融合 SOC 换电重置**，以及 **双板多项式 CRC-8 (`0x07`) 比特翻转 / `0xA5 0xA5 0x5A` 重同步 / 256 点 Q15 S 曲线 9 组行程仿真**。
 - **可观测的运行态诊断**  
   复用 `DWT->CYCCNT` 硬件周期计数器实现 FreeRTOS 运行态统计，串口输入 `RTOS` 即可实时查看各任务 **CPU 占用率 %、栈高水位、堆最低余量与日志丢包计数**。
 
@@ -119,6 +122,13 @@ flowchart TB
 | `RTOS` / `STATS` | 查看各任务状态、**CPU%**、栈高水位、堆余量与日志丢包数 |
 | `NVRAM` | 查看 `.noinit` + CRC32 持久化坐标、累计换电与故障计数 |
 
+### 3. 运行主机侧 CMake/CTest 故障注入测试
+```bash
+cmake -S tests -B tests/build
+cmake --build tests/build --config Release
+ctest --test-dir tests/build -C Release --output-on-failure -V
+```
+
 <details>
 <summary>📂 点击展开完整仓库目录结构</summary>
 
@@ -128,20 +138,21 @@ ra6t2-freertos-battery-swap/
 │   ├── src/
 │   │   ├── rtos/              # FreeRTOSConfig.h & app_rtos.c/h (6 任务 / IPC / DWT CPU%)
 │   │   ├── bsp_automation/    # 30+ 状态自动换电 & 自动充电状态机
-│   │   ├── motor_axis/        # Q15 定点 S 曲线 / XY 同步规划 / 64 位原子位置
-│   │   ├── servo/             # 舵机机械爪
-│   │   ├── bms_uart/          # BMS 帧协议 (ISR 信号量 + 递归互斥锁)
+│   │   ├── motor_axis/        # 256 点 Q15 定点 S 曲线 / XY 同步规划 / 64 位原子位置
+│   │   ├── servo/             # 舵机机械爪（异常热复位零毛刺初始夹持）
+│   │   ├── bms_uart/          # BMS 帧协议 (CRC-8 0x07 / ISR 信号量 / 递归互斥锁快照)
 │   │   ├── battery_monitor/   # 电池周期监测
 │   │   ├── network/           # ESP8266 (+IPD 分片重组) & OneNET MQTT
-│   │   ├── screen_uart/       # 串口屏驱动 (TX 信号量零忙等)
+│   │   ├── screen_uart/       # 串口屏驱动 (TX 信号量零忙等 / 100ms 触控轮询)
 │   │   ├── hmi_manager/       # 页面与步骤状态管理
-│   │   ├── debug_uart/        # 1 KB 异步日志 + SPSC 环形队列 + CLI
-│   │   ├── wdt/               # NMI 看门狗 + CRC32 .noinit NVRAM
+│   │   ├── debug_uart/        # 1 KB 异步日志 + SPSC 环形队列 + 行队列 CLI
+│   │   ├── wdt/               # NMI 看门狗 + A/B 乒乓 CRC32 .bss.noinit NVRAM
 │   │   └── hal_entry.c        # 安全启动顺序 & RTOS 启动入口
 │   ├── third_party/FreeRTOS-Kernel/   # FreeRTOS Kernel V11.1.0 (ARM_CM33_NTZ + heap_4)
 │   ├── ra_gen/ & ra_cfg/      # Renesas FSP 配置与生成代码
 │   └── RA6T2_Project.uvprojx  # Keil MDK 工程
-├── ra2e1/                     # RA2E1 BMS 源码 (BQ76920 + 奇偶均衡 + OCV/安时融合 SOC)
+├── ra2e1/                     # RA2E1 BMS 源码 (BQ76920 + 布尔安全不变量 + 奇偶均衡 + 融合 SOC)
+├── tests/                     # 主机侧 CMake/CTest 单元测试与掉电/协议故障注入套件
 ├── docs/                      # 完整架构速查与面试指南
 └── hardware/                  # BQ76920 BMS PCB (嘉立创 EDA)
 ```

@@ -32,8 +32,10 @@ void esp_uart_callback(uart_callback_args_t *p_args)
     switch (p_args->event)
     {
         case UART_EVENT_RX_CHAR:
-            if (esp8266_cnt >= sizeof(esp8266_buf)) esp8266_cnt = 0;
+            /* 始终预留末字节 '\0'，避免主任务 strstr() 越界扫描 esp8266_buf */
+            if (esp8266_cnt >= (sizeof(esp8266_buf) - 1U)) esp8266_cnt = 0U;
             esp8266_buf[esp8266_cnt++] = (unsigned char)p_args->data;
+            esp8266_buf[esp8266_cnt]   = '\0';
             break;
         case UART_EVENT_TX_COMPLETE:
             g_esp_tx_done = 1;

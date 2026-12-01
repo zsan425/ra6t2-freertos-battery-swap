@@ -122,16 +122,21 @@ void Auto_Init(void)
 void Auto_Start(void)
 {
     if (g_auto_run || g_charge_run) return;   /* 充电流程运行时禁止启动换电 */
-    g_auto_run = true;
-    state      = ASTATE_SEND_BMS_REQ;
+    g_auto_estop = false;                     /* 清除空闲期间可能残留的急停锁存 */
+    g_auto_run   = true;
+    state        = ASTATE_SEND_BMS_REQ;
     /* 上报开始换电 */
     ONENET_SetSwapStatus(SWAP_STATUS_RUNNING, MSG_START);
     printf("Auto: started\r\n");
-	    /* 安全措施：换电期间禁止充电，防止电池包端电压跳变引发保护 */
+    /* 安全措施：换电期间禁止充电，防止电池包端电压跳变引发保护 */
     uart3_force_chg_off();
 }
 void Auto_Stop(void)
 {
+    /* 立即在调用现场切断三轴硬件脉冲输出（不等 Task_Motion 5ms 周期/队列），同时置位急停标志 */
+    Motor_Axis_Stop(&g_axis_x);
+    Motor_Axis_Stop(&g_axis_y);
+    Motor_Axis_Stop(&g_axis_z);
     g_auto_estop = true;
 }
 
@@ -190,6 +195,8 @@ void Auto_Process(void)
 
     case ASTATE_SEND_BMS_REQ:
         bms_retry = 0;
+        /* 发请求前先清旧 fresh 标志，杜绝消费 Task_BMS 20s 空闲轮询遗留的陈旧数据 */
+        BMS_ClearFresh();
         uart3_request_data();
         bms_tick  = g_sys_tick;
         state     = ASTATE_WAIT_BMS_RESP;
@@ -198,13 +205,15 @@ void Auto_Process(void)
         printf("Auto: BMS request sent\r\n");
         break;
 
-        case ASTATE_WAIT_BMS_RESP:
-        if (g_bms_data.fresh)
+    case ASTATE_WAIT_BMS_RESP:
         {
-            g_bms_data.fresh = false;
-            best_cell      = 0;   
-            state = ASTATE_ANALYZE_BMS;      
-            break;
+            bms_data_t fresh_snap;
+            if (BMS_ConsumeFreshSnapshot(&fresh_snap))
+            {
+                best_cell = 0;
+                state     = ASTATE_ANALYZE_BMS;
+                break;
+            }
         }
       
         if ((g_sys_tick - bms_tick) >= BMS_TIMEOUT_MS)
@@ -658,6 +667,8 @@ void Auto_Process(void)
         Motor_Axis_Stop(&g_axis_x);
         Motor_Axis_Stop(&g_axis_y);
         Motor_Axis_Stop(&g_axis_z);
+        /* 异常中止后释放 RA2E1 禁充锁存（RA2E1 仍受 OV/OT/UT/OCD/SCD 硬件与策略保护） */
+        uart3_restore_chg_auto();
         /* 上报换电失败 */
         ONENET_SetSwapStatus(SWAP_STATUS_FAIL, MSG_FAIL);
         g_auto_run = false;

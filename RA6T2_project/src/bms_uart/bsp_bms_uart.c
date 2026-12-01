@@ -24,14 +24,16 @@ static const char *const charge_status_names[CHARGE_STATUS_COUNT] = {
     "Idle", "Charging", "Discharging"
 };
 
-/* 故障码与 RA2E1 comm.c 严格对齐：0=正常, 1=过压, 2=欠压, 3=过温, 4=欠温, 5=其他故障 */
-#define FAULT_CODE_COUNT 6
+/* 故障码与 RA2E1 comm.c 严格对齐：0=正常, 1=过压, 2=欠压, 3=过温, 4=欠温, 5=放电过流(OCD), 6=短路(SCD), 7=其他故障 */
+#define FAULT_CODE_COUNT 8
 static const char *const fault_names[FAULT_CODE_COUNT] = {
     "Normal",
     "OverVoltage",
     "UnderVoltage",
     "OverTemp",
     "UnderTemp",
+    "OverCurrent",
+    "ShortCircuit",
     "OtherFault"
 };
 
@@ -75,26 +77,34 @@ void bms_uart0_callback(uart_callback_args_t *p_args)
 /* ========== 发送帧 ========== */
 void uart3_send_frame(uint8_t cmd, uint8_t *data, uint8_t len)
 {
-    uint8_t buf[260];
-    uint8_t idx = 0;
-    buf[idx++] = 0xA5;
-    buf[idx++] = 0x5A;
-    buf[idx++] = cmd;
-    buf[idx++] = len;
-    for (uint8_t i = 0; i < len; i++) buf[idx++] = data[i];
-    uint8_t crc = 0U;
-    for (uint8_t i = 0U; i < idx; i++) crc = bms_crc8_update(crc, buf[i]);
-    buf[idx++] = crc;
+    static uint8_t s_tx_buf[260];   /* 静态发送缓冲（持 BMS 锁独占），防止超时返回导致栈上缓冲悬空 */
+    if ((len > 250U) || ((len > 0U) && (data == NULL)))
+    {
+        return;
+    }
     if (!RTOS_BmsLock()) return;
-    R_SCI_B_UART_Write(&bms_uart0_ctrl, buf, idx);
+
+    uint16_t idx = 0U;
+    s_tx_buf[idx++] = 0xA5U;
+    s_tx_buf[idx++] = 0x5AU;
+    s_tx_buf[idx++] = cmd;
+    s_tx_buf[idx++] = len;
+    for (uint8_t i = 0U; i < len; i++) s_tx_buf[idx++] = data[i];
+    uint8_t crc = 0U;
+    for (uint16_t i = 0U; i < idx; i++) crc = bms_crc8_update(crc, s_tx_buf[i]);
+    s_tx_buf[idx++] = crc;
+
+    /* 必须在启动发送前清零完成标志，防止上次超时遗留中断导致提前返回 */
+    g_uart3_tx_complete = false;
+    if (R_SCI_B_UART_Write(&bms_uart0_ctrl, s_tx_buf, idx) == FSP_SUCCESS)
     {
         uint32_t t = g_sys_tick;
-        while (!g_uart3_tx_complete) {
+        while (!g_uart3_tx_complete)
+        {
             if ((uint32_t)(g_sys_tick - t) >= 100U) break;   /* 100ms 超时，防 TX_COMPLETE 丢失死等 */
             if (RTOS_IsRunning()) { vTaskDelay(1); }
         }
     }
-    g_uart3_tx_complete = false;
     RTOS_BmsUnlock();
 }
 
@@ -126,6 +136,27 @@ bool BMS_GetDataSnapshot(bms_data_t *out)
     return out->valid;
 }
 
+void BMS_ClearFresh(void)
+{
+    if (!RTOS_BmsLock()) return;
+    g_bms_data.fresh = false;
+    RTOS_BmsUnlock();
+}
+
+bool BMS_ConsumeFreshSnapshot(bms_data_t *out)
+{
+    if (out == NULL) return false;
+    if (!RTOS_BmsLock()) return false;
+    bool ok = g_bms_data.fresh && g_bms_data.valid;
+    if (ok)
+    {
+        *out = g_bms_data;
+        g_bms_data.fresh = false;
+    }
+    RTOS_BmsUnlock();
+    return ok;
+}
+
 /* ========== 接收状态机（带 50ms 字节间超时复位与长度上限防护） ========== */
 static uint8_t  u3_state, u3_cmd, u3_len, u3_idx, u3_buf[64], u3_crc;
 static uint32_t u3_last_rx_tick = 0U;
@@ -147,6 +178,7 @@ void uart3_process_rx(void)
                 break;
             case 1:
                 if (byte == 0x5AU) { u3_state = 2U; u3_crc = bms_crc8_update(u3_crc, byte); }
+                else if (byte == 0xA5U) { u3_state = 1U; u3_crc = bms_crc8_update(0U, byte); }
                 else u3_state = 0U;
                 break;
             case 2:

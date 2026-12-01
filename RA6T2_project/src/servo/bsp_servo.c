@@ -18,18 +18,30 @@ static void Servo_SetAngle(uint8_t degree)
     R_GPT_DutyCycleSet(SERVO_PWM_CTRL, period_counts - duty, GPT_IO_PIN_GTIOCA);
 }
 
-void Servo_Init(void)
+void Servo_InitWithState(bool initial_grip)
 {
     fsp_err_t err;
 
     err = R_GPT_Open(SERVO_PWM_CTRL, SERVO_PWM_CFG);
     assert(FSP_SUCCESS == err);
 
+    /* 启动 PWM 输出前先预设目标占空比，彻底消除异常热复位瞬间的误松爪毛刺 */
+    if (initial_grip)
+    {
+        Servo_Grip();
+    }
+    else
+    {
+        Servo_Release();
+    }
+
     err = R_GPT_Start(SERVO_PWM_CTRL);
     assert(FSP_SUCCESS == err);
+}
 
-    /* 初始默认松开*/
-    Servo_Release();
+void Servo_Init(void)
+{
+    Servo_InitWithState(false);
 }
 
 void Servo_Grip(void)

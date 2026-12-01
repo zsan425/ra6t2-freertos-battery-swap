@@ -24,6 +24,7 @@ DebugConfig/
 Objects/
 Listings/
 RTE/
+tests/build/
 JLinkLog.txt
 JLinkSettings.ini
 

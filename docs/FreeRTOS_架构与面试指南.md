@@ -67,8 +67,8 @@ flowchart LR
 
 | 指标 | 数值 | 说明 |
 | :--- | :--- | :--- |
-| **Flash 占用** | **59,892 B（58.5 KB / 512 KB，11.4%）** | Code=50,332 B, RO-data=9,192 B, RW-data=368 B |
-| **RAM 占用** | **42,764 B（41.8 KB / 64 KB，65.3%）** | 含 28 KB `heap_4` + 4 KB MSP + 4 KB C 堆 + 580 B `.bss.noinit`，余量 ~22.2 KB |
+| **Flash 占用** | **60,380 B（59.0 KB / 512 KB，11.5%）** | Code=50,784 B, RO-data=9,228 B, RW-data=368 B |
+| **RAM 占用** | **43,024 B（42.0 KB / 64 KB，65.7%）** | 含 28 KB `heap_4` + 4 KB MSP + 4 KB C 堆 + 580 B `.bss.noinit`，余量 ~22.0 KB |
 | **任务数量** | **6 个业务任务 + Idle + Timer** | 总任务栈约 13.8 KB，28 KB 堆余量约 11 KB |
 | **硬实时频率** | **最高 16 kHz GPT 步进中断** | 优先级 2，高于 `configMAX_SYSCALL_INTERRUPT_PRIORITY (5)` |
 | **运动调度周期** | **5 ms 固定周期**（`vTaskDelayUntil`） | 30+ 状态换电状态机 + 充电状态机 |
@@ -105,7 +105,7 @@ Cortex-M33（RA6T2 为 4-bit 优先级，0 最高，15 最低）：
 
 > **全自动电池换电控制系统（2026 瑞萨嵌入式竞赛 国家级三等奖）**  
 > **平台与技术栈**：Renesas RA6T2 (Cortex-M33, 120MHz) + RA2E1 / TI BQ76920 / FreeRTOS V11 / Keil MDK / OneNET MQTT
-> - **FreeRTOS 多任务与并发架构**：将裸机超循环重构为 6 任务实时架构（Watchdog / Motion / BMS / HMI / DebugCLI / Cloud）；通过命令/事件队列解耦跨任务交互、递归互斥锁保护多任务串口与 BMS 快照、二值信号量/行队列实现 ISR 零轮询唤醒；为 SPSC 环形队列与 64 位步进位置补充 `volatile`、`__DMB()` 内存屏障及原子快照读取。在 64 KB SRAM 约束下完成堆栈预算（总 RAM 占用 41.8 KB / 65.3%，Flash 58.5 KB / 11.4%）。
+> - **FreeRTOS 多任务与并发架构**：将裸机超循环重构为 6 任务实时架构（Watchdog / Motion / BMS / HMI / DebugCLI / Cloud）；通过命令/事件队列解耦跨任务交互、递归互斥锁保护多任务串口与 BMS 快照、二值信号量/行队列实现 ISR 零轮询唤醒；为 SPSC 环形队列与 64 位步进位置补充 `volatile`、`__DMB()` 内存屏障及原子快照读取。在 64 KB SRAM 约束下完成堆栈预算（总 RAM 占用 42.0 KB / 65.7%，Flash 59.0 KB / 11.5%）。
 > - **硬实时运动控制与中断分层**：基于 256 点严格单调 Q15 5 次多项式 S 曲线查表实现三轴步进电机平滑加减速（最高 16 kHz GPT 中断），利用 Cortex-M33 `BASEPRI` 将步进中断置于 `configMAX_SYSCALL_INTERRUPT_PRIORITY`（5）之上，经 `fromelf -c` 反汇编确认 ISR 内 0 条 FPU 指令，消除 RTOS 临界区与 ESP8266 联网重连对运动时序的抖动。
 > - **分级看门狗与断电/复位容错**：利用 `EventGroup` 分级监控任务心跳（Motion/BMS/HMI 1.5 s 硬超时停喂触发 NMI 不可屏蔽中断，Cloud 15 s 软超时仅重启联网不误复位机械臂）；在 NMI 回调与栈溢出钩子中立即关断三轴 GPT 输出、将绝对步数写入 `.bss.noinit` 独立快照并合并进 A/B 乒乓 CRC32 存储引擎，热复位后自动恢复坐标并保持机械爪夹持防电池跌落。
 > - **双 MCU BMS 与云端诊断**：RA2E1 驱动 BQ76920 完成 5 节电芯电压/NTC 温度采集、奇偶分组被动均衡及 OCV/安时融合 SOC 估算，双板采用 `A5 5A + CMD + LEN + DATA + CRC8(0x07)` 协议与 50 ms 超时重同步通信；重构 ESP8266 `+IPD` 分片重组状态机接入 OneNET MQTT；基于 `DWT->CYCCNT` 接入 FreeRTOS 运行态统计，支持串口 `RTOS` 命令实时查看各任务 CPU% 与栈高水位。

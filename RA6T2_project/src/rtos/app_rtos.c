@@ -414,9 +414,9 @@ static void Task_BMS(void *pvParameters)
                 uart3_request_data();
             }
             RTOS_BmsUnlock();
+            /* 仅实际持锁完成巡检后才上报心跳，防锁死假活 */
+            xEventGroupSetBits(g_wdt_event_group, WDT_BIT_BMS);
         }
-
-        xEventGroupSetBits(g_wdt_event_group, WDT_BIT_BMS);
     }
 }
 
@@ -438,6 +438,8 @@ static void Task_HMI(void *pvParameters)
             LED2_TOGGLE;
             if (g_auto_run)
             {
+                /* 急停不依赖队列余量：立即硬件停轴并置位急停锁存 */
+                Auto_Stop();
                 (void)RTOS_SendMotionCmd(MOTION_CMD_AUTO_STOP);
             }
             else

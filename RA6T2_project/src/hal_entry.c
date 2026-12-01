@@ -43,17 +43,14 @@ void hal_entry(void)
     R_WDT_Refresh(&g_wdt0_ctrl);
 
     /* ============================================================
-     * 二、安全优先：伺服初始化 + WDT 复位立即夹持（防止电池掉落）
+     * 二、安全优先：先判异常复位（含 NMI->NVIC_SystemReset 置位的 SWRF + 有效快照），
+     *     再以目标状态启动舵机 PWM，杜绝异常热复位瞬间松爪跌落电池
      * ============================================================ */
-    Servo_Init();
-    if (R_SYSTEM->RSTSR1 & R_SYSTEM_RSTSR1_WDTRF_Msk)
-    {
-        Servo_Grip();
-    }
-    else
-    {
-        Servo_Release();
-    }
+    uint32_t rstsr1 = R_SYSTEM->RSTSR1;
+    bool is_fault_reset = ((rstsr1 & R_SYSTEM_RSTSR1_WDTRF_Msk) != 0U) ||
+                          (((rstsr1 & R_SYSTEM_RSTSR1_SWRF_Msk) != 0U) &&
+                           (NVRAM_HasPendingFaultSnap() || (g_wdt_magic == WDT_MAGIC)));
+    Servo_InitWithState(is_fault_reset);
 
     /* ============================================================
      * 三、外设：LED + 三轴电机
@@ -83,30 +80,29 @@ void hal_entry(void)
     ONENET_Init();
 
     /* ============================================================
-     * 六、WDT/异常热复位：CRC32 校验通过后恢复上次的电机步数位置
+     * 六、WDT/异常热复位：仅本次确实合并了有效 NMI 故障快照时恢复电机步数位置
      * ============================================================ */
-    if (NVRAM_InitAndValidate())
+    (void)NVRAM_InitAndValidate();
+    if (NVRAM_HasFreshFaultRecovery())
     {
         const nvram_record_t *rec = NVRAM_GetRecord();
-        if (rec->last_fault_code != 0U)
-        {
-            g_axis_x.pos_steps = (int64_t)rec->x_steps;
-            g_axis_y.pos_steps = (int64_t)rec->y_steps;
-            g_axis_z.pos_steps = (int64_t)rec->z_steps;
-            g_wdt_magic = 0;
-            printf("NVRAM: CRC32 OK, fault=%u, pos restored X=%lld Y=%lld Z=%lld (faults=%lu)\r\n",
-                   (unsigned)rec->last_fault_code,
-                   (long long)g_axis_x.pos_steps,
-                   (long long)g_axis_y.pos_steps,
-                   (long long)g_axis_z.pos_steps,
-                   (unsigned long)rec->wdt_reset_count);
-        }
+        g_axis_x.pos_steps = (int64_t)rec->x_steps;
+        g_axis_y.pos_steps = (int64_t)rec->y_steps;
+        g_axis_z.pos_steps = (int64_t)rec->z_steps;
+        g_wdt_magic = 0;
+        printf("NVRAM: CRC32 OK, fault=%u, pos restored X=%lld Y=%lld Z=%lld (faults=%lu)\r\n",
+               (unsigned)rec->last_fault_code,
+               (long long)g_axis_x.pos_steps,
+               (long long)g_axis_y.pos_steps,
+               (long long)g_axis_z.pos_steps,
+               (unsigned long)rec->wdt_reset_count);
     }
     else if (g_wdt_magic == WDT_MAGIC)
     {
-        g_axis_x.pos_steps = (int64_t)g_saved_x_steps;
-        g_axis_y.pos_steps = (int64_t)g_saved_y_steps;
-        g_axis_z.pos_steps = (int64_t)g_saved_z_steps;
+        /* 按有符号 int32_t 扩展，防止负数步数误转为 4294967xxx */
+        g_axis_x.pos_steps = (int64_t)(int32_t)g_saved_x_steps;
+        g_axis_y.pos_steps = (int64_t)(int32_t)g_saved_y_steps;
+        g_axis_z.pos_steps = (int64_t)(int32_t)g_saved_z_steps;
         g_wdt_magic = 0;
         printf("WDT: pos restored X=%lld Y=%lld Z=%lld\r\n",
                (long long)g_axis_x.pos_steps,

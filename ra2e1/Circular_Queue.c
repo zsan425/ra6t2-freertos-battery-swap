@@ -91,7 +91,8 @@ bool Queue_Wirte( Circular_queue_t *circular_queue, uint8_t *string, uint16_t le
     for(int i=0;i<len;i++)
     {
         circular_queue->data[circular_queue->tail]=string[i];
-        circular_queue->tail = (uint16_t)(circular_queue->tail+1)%DATA_LEN; //防止越界
+        __DMB(); /* 确保数据写入早于尾指针发布对主循环消费者可见 */
+        circular_queue->tail = (uint16_t)((circular_queue->tail+1)%DATA_LEN); //防止越界
     }
     return true;
 }

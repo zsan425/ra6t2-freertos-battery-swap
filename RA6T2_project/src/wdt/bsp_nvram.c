@@ -1,5 +1,11 @@
 #include "bsp_nvram.h"
+#ifndef HOST_TEST
 #include "hal_data.h"
+#else
+#define BSP_PLACE_IN_SECTION(x)
+#define BSP_SECTION_NOINIT
+static inline void __DMB(void) {}
+#endif
 #include <stdio.h>
 #include <string.h>
 
@@ -35,10 +41,14 @@ typedef struct {
 static nmi_fault_snap_t s_nmi_snap BSP_PLACE_IN_SECTION(BSP_SECTION_NOINIT);
 
 static nvram_record_t s_cache;
-static bool           s_restored     = false;
-static uint8_t        s_active_bank  = 0U;
-static uint16_t       s_next_slot    = 0U;
-static uint32_t       s_erase_count  = 0U;
+static bool           s_restored            = false;
+static bool           s_fresh_fault_recover = false;
+static uint8_t        s_active_bank         = 0U;
+static uint16_t       s_next_slot           = 0U;
+static uint32_t       s_erase_count         = 0U;
+
+/* 统一计算 NMI 故障快照 CRC32（从 fault_code 起至 crc32 前，不含最后写入的 magic 字段） */
+static uint32_t calc_nmi_snap_crc32(const nmi_fault_snap_t *snap);
 
 /* ==================== 默认 .bss.noinit 后端实现 ==================== */
 static bool noinit_read_slot(uint8_t bank, uint16_t slot, void *out_buf, size_t len)
@@ -93,6 +103,27 @@ static uint32_t calc_crc32(const uint8_t *data, size_t len)
         }
     }
     return ~crc;
+}
+
+static uint32_t calc_nmi_snap_crc32(const nmi_fault_snap_t *snap)
+{
+    const uint8_t *payload = (const uint8_t *)&snap->fault_code;
+    size_t         len     = offsetof(nmi_fault_snap_t, crc32) - offsetof(nmi_fault_snap_t, fault_code);
+    return calc_crc32(payload, len);
+}
+
+bool NVRAM_HasPendingFaultSnap(void)
+{
+    if (s_nmi_snap.magic != NMI_FAULT_MAGIC)
+    {
+        return false;
+    }
+    return (s_nmi_snap.crc32 == calc_nmi_snap_crc32(&s_nmi_snap));
+}
+
+bool NVRAM_HasFreshFaultRecovery(void)
+{
+    return s_fresh_fault_recover;
 }
 
 static bool is_record_valid(const nvram_record_t *rec)
@@ -183,10 +214,12 @@ bool NVRAM_InitAndValidate(void)
         (void)NVRAM_Commit(&s_cache);
     }
 
-    /* 检查独立 NMI 故障快照区：若热复位前由 NMI 写入有效 CRC32，则在启动单线程阶段合并进 A/B 持久化引擎 */
+    s_fresh_fault_recover = false;
+
+    /* 检查独立 NMI 故障快照区：若热复位前由 NMI/钩子写入有效 CRC32，则在启动单线程阶段合并进 A/B 持久化引擎 */
     if (s_nmi_snap.magic == NMI_FAULT_MAGIC)
     {
-        uint32_t snap_crc = calc_crc32((const uint8_t *)&s_nmi_snap, offsetof(nmi_fault_snap_t, crc32));
+        uint32_t snap_crc = calc_nmi_snap_crc32(&s_nmi_snap);
         if (s_nmi_snap.crc32 == snap_crc)
         {
             nvram_record_t merged = s_cache;
@@ -195,11 +228,18 @@ bool NVRAM_InitAndValidate(void)
             merged.z_steps         = s_nmi_snap.z_steps;
             merged.last_fault_code = s_nmi_snap.fault_code;
             merged.wdt_reset_count++;
-            (void)NVRAM_Commit(&merged);
-            s_restored = true;
+            if (NVRAM_Commit(&merged))
+            {
+                s_restored            = true;
+                s_fresh_fault_recover = true;
+                s_nmi_snap.magic      = 0UL; /* 仅合并落盘成功后清魔数 */
+            }
         }
-        /* 无论是否有效均清掉魔数，避免下次普通复位重复合并 */
-        s_nmi_snap.magic = 0UL;
+        else
+        {
+            /* 损坏或冷上电随机值，清掉魔数 */
+            s_nmi_snap.magic = 0UL;
+        }
     }
 
     return s_restored;
@@ -261,6 +301,12 @@ bool NVRAM_Commit(const nvram_record_t *rec)
 
 void NVRAM_SaveOnFault(int32_t x, int32_t y, int32_t z, uint16_t fault_code)
 {
+    /* 若已有更高优先级钩子（栈溢出/堆不足/Assert）写好合法快照，WDT 随后触发时不覆盖真实根因 */
+    if ((fault_code == 1U) && NVRAM_HasPendingFaultSnap())
+    {
+        return;
+    }
+
     /* NMI / 异常上下文只写独立无锁快照区，绝不重入 NVRAM_Commit() */
     s_nmi_snap.magic      = 0UL;
     s_nmi_snap.fault_code = fault_code;
@@ -268,7 +314,7 @@ void NVRAM_SaveOnFault(int32_t x, int32_t y, int32_t z, uint16_t fault_code)
     s_nmi_snap.x_steps    = x;
     s_nmi_snap.y_steps    = y;
     s_nmi_snap.z_steps    = z;
-    s_nmi_snap.crc32      = calc_crc32((const uint8_t *)&s_nmi_snap, offsetof(nmi_fault_snap_t, crc32));
+    s_nmi_snap.crc32      = calc_nmi_snap_crc32(&s_nmi_snap);
     __DMB();
     s_nmi_snap.magic      = NMI_FAULT_MAGIC;
 }

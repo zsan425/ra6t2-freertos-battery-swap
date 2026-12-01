@@ -118,22 +118,30 @@ void Motor_Axis_Start(motor_axis_t *axis)
 {
     if (axis == NULL) return;
     if (axis->limit_enabled && Motor_Axis_IsAtLimit(axis)) return;
-    R_GPT_Start(axis->p_ctrl);
-    R_GPT_OutputEnable((timer_ctrl_t *)axis->p_ctrl, GPT_IO_PIN_GTIOCB);
+    /* 先置位 running 再开启定时器与脉冲输出，避免首脉冲未计步竞态 */
     axis->running = true;
+    R_GPT_OutputEnable((timer_ctrl_t *)axis->p_ctrl, GPT_IO_PIN_GTIOCB);
+    R_GPT_Start(axis->p_ctrl);
 }
 
 void Motor_Axis_Stop(motor_axis_t *axis)
 {
     if (axis == NULL) return;
     R_GPT_OutputDisable((timer_ctrl_t *)axis->p_ctrl, GPT_IO_PIN_GTIOCB);
+    /* 同时停掉 GPT 定时器，彻底消除空闲状态下优先级 2 高频空转中断风暴 */
+    R_GPT_Stop(axis->p_ctrl);
     axis->running      = false;
-		if (axis->move_active) {
+    if (axis->move_active) {
         axis->freq_hz = axis->move_target_freq;    /* 恢复设定频率 */
     }
     axis->move_active  = false;
     axis->accelerating = false;
     axis->decelerating = false;
+    /* 外部急停打断回零时，立即恢复软限位与 homing 状态，防止后续误禁用限位 */
+    if (axis->homing) {
+        axis->homing        = false;
+        axis->limit_enabled = true;
+    }
 }
 
 void Motor_Axis_SetFreq(motor_axis_t *axis, uint32_t freq_hz)
@@ -149,8 +157,9 @@ void Motor_Axis_SetDir(motor_axis_t *axis, bool cw)
 {
     if (axis == NULL) return;
     if (axis->limit_enabled) {
-        if (cw  && axis->pos_steps >= (int64_t)axis->max_steps_limit) return;
-        if (!cw && axis->pos_steps <= 0) return;
+        int64_t pos = Motor_Axis_GetPos(axis);
+        if (cw  && pos >= (int64_t)axis->max_steps_limit) return;
+        if (!cw && pos <= 0) return;
     }
     axis->direction = cw;
     R_IOPORT_PinWrite(&g_ioport_ctrl, axis->dir_pin,
@@ -176,8 +185,12 @@ void Motor_Axis_Disable(motor_axis_t *axis)
 void Motor_Axis_ResetPos(motor_axis_t *axis)
 {
     if (axis == NULL) return;
-    if (axis->pos_steps <= 0) {
+    int64_t cur_pos = Motor_Axis_GetPos(axis);
+    if (cur_pos <= 0) {
+        uint32_t pm = __get_PRIMASK();
+        __disable_irq();
         axis->pos_steps = 0;
+        __set_PRIMASK(pm);
         axis->homing = false;
         return;
     }
@@ -186,21 +199,25 @@ void Motor_Axis_ResetPos(motor_axis_t *axis)
     /* 保存当前状态，复位完成后恢复 */
     axis->saved_direction = axis->direction;
     axis->saved_freq_hz   = axis->freq_hz;
-    axis->limit_enabled   = false;
 
     Motor_Axis_Stop(axis);
 
-    /* 利用 MoveRel 的加减速算法回零 */
-    int32_t steps_back = -(int32_t)axis->pos_steps;
-    axis->homing = true;            /* 标记复位中，axis_is_idle() 会等待 */
-    Motor_Axis_MoveRel(axis, steps_back, HOMING_FREQ_HZ);
+    /* 在 Stop 之后关闭软限位并置位 homing，利用 MoveRel 的加减速算法回零 */
+    axis->limit_enabled   = false;
+    int32_t steps_back    = -(int32_t)Motor_Axis_GetPos(axis);
+    axis->homing          = true;            /* 标记复位中，axis_is_idle() 会等待 */
+    if (!Motor_Axis_MoveRel(axis, steps_back, HOMING_FREQ_HZ)) {
+        axis->homing        = false;
+        axis->limit_enabled = true;
+    }
 }
 
 bool Motor_Axis_IsAtLimit(motor_axis_t *axis)
 {
     if (axis == NULL || !axis->limit_enabled) return false;
-    if (axis->direction) return (axis->pos_steps >= (int64_t)axis->max_steps_limit);
-    else                 return (axis->pos_steps <= 0);
+    int64_t pos = Motor_Axis_GetPos(axis);
+    if (axis->direction) return (pos >= (int64_t)axis->max_steps_limit);
+    else                 return (pos <= 0);
 }
 
 /* ========== 定长移动（支持短行程自适应加减速，返回是否成功接单） ========== */
@@ -364,22 +381,25 @@ static void axis_tick(motor_axis_t *axis)
             axis->decel_count  = 0U;
         }
     }
-		    /* 定长移动到位 */
+    /* 定长移动到位 */
     if (axis->move_active && axis->pos_steps == axis->target_pos_steps) {
+        bool was_homing = axis->homing;
         Motor_Axis_Stop(axis);
-        if (axis->homing) {
-            axis->pos_steps      = 0;
-            axis->homing         = false;
-            axis->limit_enabled  = true;
+        if (was_homing) {
+            axis->pos_steps = 0;
             Motor_Axis_SetDir(axis, axis->saved_direction);
             Motor_Axis_SetFreq(axis, axis->saved_freq_hz);
         }
         return;
     }
 
-    /* 限位保护 */
-    if (axis->limit_enabled && Motor_Axis_IsAtLimit(axis)) {
-        Motor_Axis_Stop(axis);
+    /* 限位保护（ISR 内直接读整型，零浮点且无需重复开关 PRIMASK） */
+    if (axis->limit_enabled) {
+        bool at_limit = axis->direction ? (axis->pos_steps >= (int64_t)axis->max_steps_limit)
+                                        : (axis->pos_steps <= 0);
+        if (at_limit) {
+            Motor_Axis_Stop(axis);
+        }
     }
 }
 

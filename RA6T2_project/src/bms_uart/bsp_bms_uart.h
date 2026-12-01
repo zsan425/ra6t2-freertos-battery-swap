@@ -42,5 +42,7 @@ void uart3_request_data(void);
 void uart3_force_chg_off(void);
 void uart3_restore_chg_auto(void);
 bool BMS_GetDataSnapshot(bms_data_t *out);
+void BMS_ClearFresh(void);
+bool BMS_ConsumeFreshSnapshot(bms_data_t *out);
 
 #endif

@@ -262,94 +262,90 @@ uint8_t DSG_State_Clear_Function(uint8_t *DSG_Flag, float *CC_A) {
     return 0;
 }
 
+extern uint8_t OCD_Flag;
+extern uint8_t SCD_Flag;
+extern uint8_t g_force_chg_off;
+
+/* ---------- 纯布尔安全不变量裁决（覆盖全部 128 组合，无死循环砖机风险） ----------
+ *  充电允许条件：无 OT / UT / OV / OCD / SCD 且未被换电指令(0x05)锁存禁充
+ *  放电允许条件：无 OT / UT / UV / OCD / SCD
+ */
+void BMS_EvaluateFetPolicy(uint8_t ot, uint8_t ut,
+                           uint8_t ov, uint8_t uv,
+                           uint8_t ocd, uint8_t scd,
+                           uint8_t force_chg_off,
+                           uint8_t *expect_chg, uint8_t *expect_dsg)
+{
+    uint8_t temp_or_curr_fault = (uint8_t)(ot || ut || ocd || scd);
+    if (expect_chg != NULL)
+    {
+        *expect_chg = (uint8_t)(!temp_or_curr_fault && !ov && !force_chg_off);
+    }
+    if (expect_dsg != NULL)
+    {
+        *expect_dsg = (uint8_t)(!temp_or_curr_fault && !uv);
+    }
+}
+
 /* ---------- 综合 MOS 控制逻辑 ---------- */
 uint8_t Flag_State_Function(uint8_t *OV_Flag, uint8_t *UV_Flag,
                             uint8_t *OT_Flag, uint8_t *UT_Flag,
                             uint8_t *CHG_Flag, uint8_t *DSG_Flag) {
+    (void)CHG_Flag;
+    (void)DSG_Flag;
     uint8_t reg_error = 0;
 
-    // 硬保护：最高电压限制
+    // 硬保护：最高电压限制（单芯超 4230mV 立即拉断 CHG/DSG，不阻塞主循环以便上报 RA6T2）
     uint16_t cell_voltages[5];
     if (VCC_BAT_ALL_MV(cell_voltages, &reg_error) != 0) {
-        Serial_Printf("Failed to read all cell voltages, abort MOS control\r\n");
-        Manual_Intervention("Voltage read failure in Flag_State_Function");
+        Serial_Printf("Failed to read all cell voltages, fail-safe FET OFF\r\n");
+        (void)BQ76920_ControlFET(CHG_OFF, &reg_error);
+        (void)BQ76920_ControlFET(DSG_OFF, &reg_error);
         return 1;
     }
     for (int i = 0; i < 5; i++) {
         if (cell_voltages[i] > OV_HARD_LIMIT_mV) {
             Serial_Printf("CRITICAL: Cell%d voltage = %u mV > %d mV\r\n",
                           i+1, cell_voltages[i], OV_HARD_LIMIT_mV);
-            Manual_Intervention("Cell voltage exceeds hard limit 4230mV");
+            *OV_Flag = 1;
+            (void)BQ76920_ControlFET(CHG_OFF, &reg_error);
+            (void)BQ76920_ControlFET(DSG_OFF, &reg_error);
             return 1;
         }
     }
 
-    // 标志位编码
-    uint8_t code = (uint8_t)(((*OT_Flag) << 5) | ((*UT_Flag) << 4) |
-                             ((*OV_Flag) << 3) | ((*UV_Flag) << 2) |
-                             ((*CHG_Flag) << 1) | (*DSG_Flag));
     uint8_t expect_chg = 0, expect_dsg = 0;
-    uint8_t valid = 1;
+    BMS_EvaluateFetPolicy(*OT_Flag, *UT_Flag, *OV_Flag, *UV_Flag,
+                          OCD_Flag, SCD_Flag, g_force_chg_off,
+                          &expect_chg, &expect_dsg);
 
-    switch (code) {
-        case 0x00: expect_chg = 1; expect_dsg = 1; break;
-        case (1<<5): expect_chg = 0; expect_dsg = 0; break;
-        case (1<<4): expect_chg = 0; expect_dsg = 0; break;
-        case (1<<3): expect_chg = 0; expect_dsg = 1; break;
-        case (1<<2): expect_chg = 1; expect_dsg = 0; break;
-        case ((1<<5) | (1<<3)): expect_chg = 0; expect_dsg = 0; break;
-        case ((1<<5) | (1<<2)): expect_chg = 0; expect_dsg = 0; break;
-        case ((1<<4) | (1<<3)): expect_chg = 0; expect_dsg = 0; break;
-        case ((1<<4) | (1<<2)): expect_chg = 0; expect_dsg = 0; break;
-        case (1<<1): expect_chg = 1; expect_dsg = 1; break;
-        case (1<<0): expect_chg = 1; expect_dsg = 1; break;
-        case ((1<<2) | (1<<1)): expect_chg = 1; expect_dsg = 1; break;
-        case ((1<<3) | (1<<0)): expect_chg = 1; expect_dsg = 1; break;
-        case ((1<<2) | (1<<0)): expect_chg = 1; expect_dsg = 0; break;
-        case ((1<<3) | (1<<1)): expect_chg = 0; expect_dsg = 1; break;
-        default:
-            valid = 0;
-            expect_chg = 0;
-            expect_dsg = 0;
-            break;
-    }
-
-    if (!valid) {
-        Serial_Printf("Invalid flag combination! code=0x%02X\r\n", code);
-        Manual_Intervention("Invalid flag combination in Flag_State_Function");
-    }
-
-    // 硬件标志清除预判
+    // 仅在对应故障标志已由恢复函数确认解除时，才清除硬件 OV/UV 锁存位
     uint8_t sys_stat = 0;
     uint8_t clear_mask = 0;
     if (status_reg(&sys_stat, &reg_error) == 0) {
-        if (expect_chg && ((sys_stat & (1<<2)) || (*OV_Flag == 1)))
-            clear_mask |= (1<<2);
-        if (expect_dsg && ((sys_stat & (1<<3)) || (*UV_Flag == 1)))
-            clear_mask |= (1<<3);
+        if (expect_chg && (*OV_Flag == 0) && (sys_stat & (1U << 2)))
+            clear_mask |= (uint8_t)(1U << 2);
+        if (expect_dsg && (*UV_Flag == 0) && (sys_stat & (1U << 3)))
+            clear_mask |= (uint8_t)(1U << 3);
         if (clear_mask) {
             ClearSysStatBit(clear_mask, &reg_error);
             Delay_ms(2);
         }
     }
 
-    // 执行 MOS 控制
+    // 执行 MOS 控制（优先关断，失败仅报错不砖机以维持与 RA6T2 的故障上报通道）
     if (expect_chg) {
-        if (BQ76920_ControlFET(CHG_ON, &reg_error) != 0)
-            Manual_Intervention("Flag_State: CHG_ON failed");
+        (void)BQ76920_ControlFET(CHG_ON, &reg_error);
     } else {
-        if (BQ76920_ControlFET(CHG_OFF, &reg_error) != 0)
-            Manual_Intervention("Flag_State: CHG_OFF failed");
+        (void)BQ76920_ControlFET(CHG_OFF, &reg_error);
     }
     if (expect_dsg) {
-        if (BQ76920_ControlFET(DSG_ON, &reg_error) != 0)
-            Manual_Intervention("Flag_State: DSG_ON failed");
+        (void)BQ76920_ControlFET(DSG_ON, &reg_error);
     } else {
-        if (BQ76920_ControlFET(DSG_OFF, &reg_error) != 0)
-            Manual_Intervention("Flag_State: DSG_OFF failed");
+        (void)BQ76920_ControlFET(DSG_OFF, &reg_error);
     }
 
-    return valid ? 0 : 1;
+    return 0;
 }
 
 /* ---------- 被动均衡控制（25mV/10mV 滞回 + 奇偶分组 + CELLBAL1 整掩码原子写防相邻同时导通） ---------- */
@@ -370,9 +366,22 @@ uint8_t VD_Open_Function(uint8_t *CHG_Flag) {
         return 1;
     }
 
+    /* 仅统计有效在位电芯（>= 1500mV）的均值，防止空仓拉低均值导致满仓电芯误持续泄放 */
     uint32_t sum = 0;
-    for (int i = 0; i < 5; i++) sum += voltages[i];
-    uint16_t avg = (uint16_t)(sum / 5U);
+    uint8_t  present_cnt = 0;
+    for (int i = 0; i < 5; i++) {
+        if (voltages[i] >= 1500U) {
+            sum += voltages[i];
+            present_cnt++;
+        }
+    }
+    if (present_cnt < 2U) {
+        (void)BQ76920_WriteReg(BQ76920_CELLBAL1, 0x00);
+        for (int i = 0; i < 5; i++) s_bal_active[i] = 0;
+        LED1_OFF(); LED2_OFF(); LED3_OFF(); LED4_OFF(); LED5_OFF();
+        return 0;
+    }
+    uint16_t avg = (uint16_t)(sum / present_cnt);
 
     for (int i = 0; i < 5; i++) {
         if (voltages[i] < VD_BALANCE_MIN_V_mV) {

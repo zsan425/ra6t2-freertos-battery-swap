@@ -35,8 +35,14 @@ typedef struct {
 /* 可选：注册外部 Data Flash (r_flash_hp) 后端，须在 NVRAM_InitAndValidate() 前调用 */
 void NVRAM_RegisterBackend(const nvram_storage_ops_t *ops);
 
+/* 启动前预检独立 NMI 故障快照是否有效（供 Servo 上电防跌落夹持判定，不修改快照） */
+bool NVRAM_HasPendingFaultSnap(void);
+
 /* 上电扫描 A/B 双区，恢复最新有效记录（有效返回 true，冷上电自动格式化并返回 false） */
 bool NVRAM_InitAndValidate(void);
+
+/* 本次上电是否刚从 NMI 故障快照合并恢复了异常现场（仅当次有效，防止普通复位误恢复旧坐标） */
+bool NVRAM_HasFreshFaultRecovery(void);
 
 /* 追加写入当前记录（满区自动执行 A/B 乒乓迁移 + 回读校验 + 擦除旧区） */
 bool NVRAM_Commit(const nvram_record_t *rec);

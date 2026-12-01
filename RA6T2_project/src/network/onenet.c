@@ -589,6 +589,7 @@ static void onenet_rev_pro(unsigned char *cmd)
     }
 
     if (cmdid_topic != NULL &&
+        ((size_t)topic_len == strlen(s_topic_invoke)) &&
         strncmp(cmdid_topic, s_topic_invoke, topic_len) == 0) {
         /* 换电指令：payload 是 {"id":"123","version":"1.0","params":{}} */
         char id[32] = "0";
@@ -629,6 +630,7 @@ static void onenet_rev_pro(unsigned char *cmd)
         s_swap_requested = 1;
     }
     else if (cmdid_topic != NULL &&
+             ((size_t)topic_len == strlen(s_topic_post_reply)) &&
              strncmp(cmdid_topic, s_topic_post_reply, topic_len) == 0) {
         /* 上报结果回复：平台是否接受我们的属性上报（200=成功，否则看 msg） */
         printf("[ONENET] ★ 上报回复: %.*s\r\n", (int)req_len, (const char *)req_payload);

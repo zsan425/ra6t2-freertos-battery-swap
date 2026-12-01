@@ -15,12 +15,15 @@
 
 
 /* ========== 全局变量 ========== */
-uint8_t OV_Flag = 0;
-uint8_t UV_Flag = 0;
-uint8_t OT_Flag = 0;
-uint8_t UT_Flag = 0;
-uint8_t CHG_Flag = 0;
-uint8_t DSG_Flag = 0;
+uint8_t OV_Flag         = 0;
+uint8_t UV_Flag         = 0;
+uint8_t OT_Flag         = 0;
+uint8_t UT_Flag         = 0;
+uint8_t OCD_Flag        = 0;
+uint8_t SCD_Flag        = 0;
+uint8_t CHG_Flag        = 0;
+uint8_t DSG_Flag        = 0;
+uint8_t g_force_chg_off = 0;   /* RA6T2 换电期间通过 0x05 锁存禁充，0x06 释放 */
 float g_current = 0.0f;
 static bms_soc_estimator_t s_cell_soc[5];
 
@@ -45,57 +48,52 @@ static uint8_t Poll_SYS_STAT(void) {
     }
     if (sys_stat == 0) return 0;
 
-    // 电流数据就绪
-    if (sys_stat & (1 << 7)) {
+    // 电流数据就绪：读完必须向硬件写 1 清零 CC_READY (W1C)，避免永久粘滞
+    if (sys_stat & (1U << 7)) {
         float current = 0;
         status = CC_A(&current, &reg_error);
         if (status == 0) g_current = current;
         else Serial_Printf("CC_A read error\r\n");
-        sys_stat &= ~(1 << 7);
+        (void)ClearSysStatBit((uint8_t)(1U << 7), &reg_error);
+        sys_stat &= (uint8_t)(~(1U << 7));
     }
     if (sys_stat == 0) return 0;
 
-    // 内部故障
-    if (sys_stat & (1 << 5)) {
+    // 内部故障：仅重初始化 AFE，不盲目打开 FET，交由主循环 Flag_State_Function 按安全不变量裁决
+    if (sys_stat & (1U << 5)) {
         Serial_Printf("DEVICE_XREADY fault detected\r\n");
         status = BQ76920_Init_NoFET_NoCC(&reg_error);
         if (status != 0) Manual_Intervention("DEVICE_XREADY init fail");
-        BQ76920_WriteReg(BQ76920_SYS_STAT, 0xFF);
+        (void)BQ76920_WriteReg(BQ76920_SYS_STAT, 0xFF);
         delay_ms(300);
         uint8_t new_stat = 0;
-        BQ76920_ReadReg(BQ76920_SYS_STAT, &new_stat);
+        (void)BQ76920_ReadReg(BQ76920_SYS_STAT, &new_stat);
         if (new_stat != 0) Manual_Intervention("DEVICE_XREADY persistent");
         status = BQ76920_Init(&reg_error);
         if (status != 0) Manual_Intervention("DEVICE_XREADY reinit fail");
-        if (BQ76920_ControlFET(CHG_ON, &reg_error) != 0 ||
-            BQ76920_ControlFET(DSG_ON, &reg_error) != 0)
-            Manual_Intervention("Enable FETs after XREADY fail");
         return 0;
     }
 
-    // ALERT 引脚触发
-    if (sys_stat & (1 << 4)) {
+    // ALERT 引脚触发：同样交由 Flag_State_Function 统一裁决 FET
+    if (sys_stat & (1U << 4)) {
         Serial_Printf("OVRD_ALERT fault detected\r\n");
         status = BQ76920_Init_NoFET_NoCC(&reg_error);
         if (status != 0) Manual_Intervention("OVRD_ALERT init fail");
-        BQ76920_WriteReg(BQ76920_SYS_STAT, 0xFF);
+        (void)BQ76920_WriteReg(BQ76920_SYS_STAT, 0xFF);
         delay_ms(300);
         uint8_t new_stat = 0;
-        BQ76920_ReadReg(BQ76920_SYS_STAT, &new_stat);
+        (void)BQ76920_ReadReg(BQ76920_SYS_STAT, &new_stat);
         if (new_stat != 0) Manual_Intervention("OVRD_ALERT persistent");
         status = BQ76920_Init(&reg_error);
         if (status != 0) Manual_Intervention("OVRD_ALERT reinit fail");
-        if (BQ76920_ControlFET(CHG_ON, &reg_error) != 0 ||
-            BQ76920_ControlFET(DSG_ON, &reg_error) != 0)
-            Manual_Intervention("Enable FETs after OVRD_ALERT fail");
         return 0;
     }
 
-    // 硬件过压/欠压
-    if (sys_stat & (1 << 3)) UV_Flag = 1;
-    if (sys_stat & (1 << 2)) OV_Flag = 1;
-
-    // 完全忽略 SCD/OCD（bit0/bit1），不处理、不打印、不清除
+    // 硬件过压 / 欠压 / 放电过流 (OCD) / 短路 (SCD) 锁存上报
+    if (sys_stat & (1U << 3)) UV_Flag  = 1;
+    if (sys_stat & (1U << 2)) OV_Flag  = 1;
+    if (sys_stat & (1U << 1)) SCD_Flag = 1;
+    if (sys_stat & (1U << 0)) OCD_Flag = 1;
 
     return 0;
 }

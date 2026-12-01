@@ -7,8 +7,8 @@
 
 typedef struct
 {
-    uint16_t head;   //头指针
-    uint16_t tail;   //尾指针
+    volatile uint16_t head;   //头指针（SPSC 消费者更新）
+    volatile uint16_t tail;   //尾指针（SPSC 生产者 ISR 更新）
     uint8_t data[DATA_LEN];  //队列数据
 } Circular_queue_t;
 

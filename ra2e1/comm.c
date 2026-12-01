@@ -11,8 +11,11 @@ extern uint8_t OV_Flag;
 extern uint8_t UV_Flag;
 extern uint8_t OT_Flag;
 extern uint8_t UT_Flag;
+extern uint8_t OCD_Flag;
+extern uint8_t SCD_Flag;
 extern uint8_t CHG_Flag;
 extern uint8_t DSG_Flag;
+extern uint8_t g_force_chg_off;
 
 /* ========== 私有的接收环形队列 ========== */
 static Circular_queue_t comm_rx_queue;
@@ -108,8 +111,9 @@ void COMM_Process(void)
             case 0: // 等待帧头 0xA5
                 if (byte == 0xA5U) { rx_state = 1U; rx_crc = comm_crc8_update(0U, byte); }
                 break;
-            case 1: // 等待帧头 0x5A
+            case 1: // 等待帧头 0x5A（收到连续 0xA5 时保留在 state 1，防止丢帧）
                 if (byte == 0x5AU) { rx_state = 2U; rx_crc = comm_crc8_update(rx_crc, byte); }
+                else if (byte == 0xA5U) { rx_state = 1U; rx_crc = comm_crc8_update(0U, byte); }
                 else rx_state = 0U;
                 break;
             case 2: // 命令
@@ -148,13 +152,16 @@ static void comm_handle_cmd(uint8_t cmd, uint8_t *data, uint8_t len)
     }
     else if (cmd == 0x05)
     {
+        /* 锁存换电禁充标志并立即关断 CHG FET，防止主循环 Flag_State_Function 100ms 内重新打开 */
+        g_force_chg_off = 1U;
         (void)BQ76920_ControlFET(CHG_OFF, &reg_err);
-        Serial_Printf("[COMM] Force CHG OFF\r\n");
+        Serial_Printf("[COMM] Force CHG OFF (latched)\r\n");
     }
     else if (cmd == 0x06)
     {
-        (void)BQ76920_ControlFET(CHG_ON, &reg_err);
-        Serial_Printf("[COMM] Restore CHG AUTO\r\n");
+        /* 仅释放换电禁充锁存，绝不绕过 OV/OT/UT/OCD/SCD 保护直接硬开 CHG_ON */
+        g_force_chg_off = 0U;
+        Serial_Printf("[COMM] Release CHG inhibit (auto policy)\r\n");
     }
 }
 
@@ -197,12 +204,14 @@ void comm_send_response(void)
     else if (DSG_Flag)              chg = 2;
     tx_data[9] = chg;
 
-    /* 4) 故障状态（0 正常，1 过压，2 欠压，3 过温，4 欠温） */
+    /* 4) 故障状态（0 正常，1 过压，2 欠压，3 过温，4 欠温，5 放电过流 OCD，6 短路 SCD） */
     uint8_t fault = 0;
-    if (OV_Flag)        fault = 1;
-    else if (UV_Flag)   fault = 2;
+    if (SCD_Flag)       fault = 6;
+    else if (OCD_Flag)  fault = 5;
     else if (OT_Flag)   fault = 3;
     else if (UT_Flag)   fault = 4;
+    else if (OV_Flag)   fault = 1;
+    else if (UV_Flag)   fault = 2;
     tx_data[10] = fault;
 
     /* 5) MOS 硬件状态（bit0=CHG, bit1=DSG） */

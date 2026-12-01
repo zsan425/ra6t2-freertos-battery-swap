@@ -23,6 +23,13 @@ uint8_t UT_State_Check_Function(uint8_t *UT_Flag);
 uint8_t CHG_State_Clear_Function(uint8_t *CHG_Flag, float *CC_A);
 uint8_t DSG_State_Clear_Function(uint8_t *DSG_Flag, float *CC_A);
 
+// ---------- 纯函数安全不变量裁决（支持主机 128 状态真值表穷举测试） ----------
+void BMS_EvaluateFetPolicy(uint8_t ot, uint8_t ut,
+                           uint8_t ov, uint8_t uv,
+                           uint8_t ocd, uint8_t scd,
+                           uint8_t force_chg_off,
+                           uint8_t *expect_chg, uint8_t *expect_dsg);
+
 // ---------- 综合 FET 控制 ----------
 uint8_t Flag_State_Function(uint8_t *OV_Flag, uint8_t *UV_Flag,
                             uint8_t *OT_Flag, uint8_t *UT_Flag,
